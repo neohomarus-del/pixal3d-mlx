@@ -59,6 +59,8 @@ class MlxFlowModelAdapter(nn.Module):
 
     The upstream PT sampler calls model(x_t, t, cond, **kwargs).
     This adapter converts tensors, runs the MLX model, and converts back.
+    `cond` may be either a torch tensor (cross mode) or a dict
+    {global, proj} (proj mode). Dict values are converted element-wise.
     """
 
     def __init__(self, mlx_model, is_sparse: bool = False):
@@ -74,8 +76,24 @@ class MlxFlowModelAdapter(nn.Module):
             return self._forward_sparse(x, t, cond, **kwargs)
         return self._forward_dense(x, t, cond)
 
+    def _cond_to_mx(self, cond):
+        """Convert torch cond (tensor or dict) to MLX cond."""
+        if isinstance(cond, dict):
+            out = {}
+            for k, v in cond.items():
+                if isinstance(v, SparseTensor):
+                    # The MLX proj-attn block only needs the dense (N, proj_in)
+                    # feats — extract via the upstream wrapper.
+                    out[k] = _torch_to_mx(v.feats)
+                elif isinstance(v, torch.Tensor):
+                    out[k] = _torch_to_mx(v)
+                else:
+                    out[k] = v  # already mx or numeric
+            return out
+        return _torch_to_mx(cond)
+
     def _forward_dense(self, x, t, cond):
-        mx_out = self._mlx(_torch_to_mx(x), _torch_to_mx(t), _torch_to_mx(cond))
+        mx_out = self._mlx(_torch_to_mx(x), _torch_to_mx(t), self._cond_to_mx(cond))
         return _mx_to_torch(mx_out)
 
     def _forward_sparse(self, x, t, cond, **kwargs):
@@ -83,7 +101,7 @@ class MlxFlowModelAdapter(nn.Module):
         if kwargs.get('concat_cond') is not None:
             mx_kwargs['concat_cond'] = _sparse_to_mlx(kwargs['concat_cond'])
         mx_out = self._mlx(
-            _sparse_to_mlx(x), _torch_to_mx(t), _torch_to_mx(cond), **mx_kwargs
+            _sparse_to_mlx(x), _torch_to_mx(t), self._cond_to_mx(cond), **mx_kwargs
         )
         return _mlx_to_sparse(mx_out, x)
 
@@ -261,4 +279,88 @@ class MlxImageCondAdapter:
         return self
 
     def cpu(self):
+        return self
+
+
+# ---------------------------------------------------------------------------
+# MlxDinoV3ProjAdapter
+# ---------------------------------------------------------------------------
+
+class _NoOpProjGrid:
+    """Lightweight stub that satisfies the upstream's
+    `proj_grid.__class__(grid_resolution=..., image_resolution=...).to(device)`
+    rebuild contract without doing anything — the MLX adapter handles the
+    actual rebuild via its grid_resolution setter, so this just absorbs the
+    subsequent `proj_grid = stub` assignment."""
+    def __init__(self, grid_resolution=None, image_resolution=None):
+        self.grid_resolution = grid_resolution
+        self.image_resolution = image_resolution
+    def to(self, device):
+        return self
+
+
+class MlxDinoV3ProjAdapter(nn.Module):
+    """Wraps MlxDinoV3ProjFeatureExtractor for Pixal3DImageTo3DPipeline.
+
+    Upstream calls:
+        z_global, z_proj = image_cond_model(
+            image_list, camera_angle_x=..., distance=..., mesh_scale=...,
+        )
+    Both inputs/outputs are torch tensors. This adapter bridges to the MLX
+    model and returns torch tensors.
+
+    The HR shape stages set `image_cond_model.grid_resolution = override`
+    and then assign a freshly-constructed proj_grid. Our grid_resolution
+    setter intercepts the first action and rebuilds the MLX proj_grid; the
+    proj_grid setter is a no-op since the rebuild already happened.
+    """
+
+    def __init__(self, mlx_ext):
+        super().__init__()
+        self._mlx = mlx_ext
+        self.image_size = mlx_ext.image_size
+        self.proj_channels = mlx_ext.proj_channels
+        self.use_naf_upsample = mlx_ext.use_naf_upsample
+
+    # --- grid_resolution mirrors the underlying MLX wrapper; setter rebuilds
+    # the MLX proj_grid in place.
+    @property
+    def grid_resolution(self):
+        return self._mlx.grid_resolution
+
+    @grid_resolution.setter
+    def grid_resolution(self, value):
+        if value != self._mlx.grid_resolution:
+            from .dinov3_proj import MlxProjGrid
+            self._mlx.proj_grid = MlxProjGrid(value, self._mlx.image_size)
+            self._mlx.grid_resolution = value
+
+    # --- proj_grid: read returns a stub (with current values); write no-ops.
+    @property
+    def proj_grid(self):
+        return _NoOpProjGrid(self._mlx.grid_resolution, self._mlx.image_size)
+
+    @proj_grid.setter
+    def proj_grid(self, value):
+        # No-op: grid_resolution setter already did the rebuild.
+        pass
+
+    def forward(self, images, camera_angle_x, distance=None, mesh_scale=None):
+        cam_mx = _torch_to_mx(camera_angle_x) if isinstance(camera_angle_x, torch.Tensor) else mx.array(camera_angle_x)
+        dist_mx = _torch_to_mx(distance) if isinstance(distance, torch.Tensor) else mx.array(distance)
+        scale_mx = _torch_to_mx(mesh_scale) if isinstance(mesh_scale, torch.Tensor) else mx.array(mesh_scale)
+        zg_mx, zp_mx = self._mlx(images, cam_mx, dist_mx, scale_mx)
+        mx.eval(zg_mx, zp_mx)
+        return _mx_to_torch(zg_mx), _mx_to_torch(zp_mx)
+
+    def __call__(self, images, **kwargs):
+        return self.forward(images, **kwargs)
+
+    def to(self, *args, **kwargs):
+        return self
+
+    def cpu(self):
+        return self
+
+    def eval(self):
         return self
