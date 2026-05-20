@@ -48,9 +48,17 @@ def remap_flow_model_weights(weights: dict) -> dict:
       blocks.0.mlp.mlp.0.weight → blocks.0.mlp.mlp.layers.0.weight
       adaLN_modulation.1.weight → adaLN_modulation.layers.1.weight
       t_embedder.mlp.0.weight   → t_embedder.mlp.layers.0.weight
+
+    Skips parameters our MLX model recomputes at runtime:
+      - `rope_phases.*`: PT precomputed RoPE buffer; MLX recomputes via
+        compute_rope_phases().
     """
     remapped = {}
     for k, v in weights.items():
+        # PT-side precomputed RoPE buffer — MLX recomputes at runtime.
+        if k.startswith('rope_phases.') or k == 'rope_phases':
+            continue
+
         new_k = k
         # blocks.N.xxx stays as-is (MLX uses integer indices for lists)
         # Only remap Sequential containers within blocks

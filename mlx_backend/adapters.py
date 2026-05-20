@@ -77,16 +77,20 @@ class MlxFlowModelAdapter(nn.Module):
         return self._forward_dense(x, t, cond)
 
     def _cond_to_mx(self, cond):
-        """Convert torch cond (tensor or dict) to MLX cond."""
+        """Convert torch cond (tensor or dict) to MLX cond.
+
+        Duck-types SparseTensor (trellis2 vs pixal3d packages each ship their
+        own class with a `.feats` torch tensor) — `isinstance(v, SparseTensor)`
+        from one package won't match the other.
+        """
         if isinstance(cond, dict):
             out = {}
             for k, v in cond.items():
-                if isinstance(v, SparseTensor):
-                    # The MLX proj-attn block only needs the dense (N, proj_in)
-                    # feats — extract via the upstream wrapper.
-                    out[k] = _torch_to_mx(v.feats)
-                elif isinstance(v, torch.Tensor):
+                if isinstance(v, torch.Tensor):
                     out[k] = _torch_to_mx(v)
+                elif hasattr(v, 'feats') and isinstance(v.feats, torch.Tensor):
+                    # SparseTensor-like: take dense (N, C) feats only.
+                    out[k] = _torch_to_mx(v.feats)
                 else:
                     out[k] = v  # already mx or numeric
             return out

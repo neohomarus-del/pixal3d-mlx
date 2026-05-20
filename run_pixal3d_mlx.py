@@ -24,6 +24,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 import mlx.core as mx
+import torch
 from PIL import Image
 
 
@@ -31,6 +32,13 @@ REPO_ROOT = os.path.dirname(os.path.abspath(__file__))
 TRELLIS_DIR = "/Volumes/OSCOO PSSD/ai-tools/trellis2-apple"
 sys.path.insert(0, TRELLIS_DIR)
 sys.path.insert(0, REPO_ROOT)
+
+# Upstream Pixal3D pipeline (`pixal3d/pipelines/pixal3d_image_to_3d.py`) calls
+# `torch.cuda.synchronize()` in decode_latent unconditionally. On Apple this
+# raises "Torch not compiled with CUDA enabled". Make it a no-op so we don't
+# need to fork the pipeline file.
+if not torch.cuda.is_available():
+    torch.cuda.synchronize = lambda *a, **k: None
 
 # Pin MLX work to a single thread (same pattern as trellis2-apple/app_mlx.py).
 _mlx_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mlx")
