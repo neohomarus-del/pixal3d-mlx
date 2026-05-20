@@ -30,6 +30,21 @@ def _metal_mem_mb() -> str:
         return "N/A"
 
 
+def _cast_cond(cond, dtype):
+    """Cast cond to dtype. cond may be a tensor (cross mode) or a dict (proj mode)."""
+    if isinstance(cond, dict):
+        out = {}
+        for k, v in cond.items():
+            if hasattr(v, 'feats') and not isinstance(v, mx.array):
+                # MlxSparseTensor-like — clone with cast feats.
+                v = v.__class__(feats=v.feats.astype(dtype), coords=v.coords)
+            else:
+                v = v.astype(dtype)
+            out[k] = v
+        return out
+    return cond.astype(dtype)
+
+
 class MlxTimestepEmbedder(nn.Module):
     """Sinusoidal timestep embedding → MLP."""
 
@@ -80,6 +95,8 @@ class MlxSparseStructureFlowModel(nn.Module):
         share_mod: bool = True,
         qk_rms_norm: bool = True,
         qk_rms_norm_cross: bool = True,
+        image_attn_mode: str = "cross",
+        proj_in_channels: int = None,
     ):
         super().__init__()
         self.resolution = resolution
@@ -89,6 +106,7 @@ class MlxSparseStructureFlowModel(nn.Module):
         self.num_heads = num_heads
         self.pe_mode = pe_mode
         self.share_mod = share_mod
+        self.image_attn_mode = image_attn_mode
 
         self.t_embedder = MlxTimestepEmbedder(model_channels)
         if share_mod:
@@ -107,6 +125,8 @@ class MlxSparseStructureFlowModel(nn.Module):
                 share_mod=share_mod,
                 qk_rms_norm=qk_rms_norm,
                 qk_rms_norm_cross=qk_rms_norm_cross,
+                image_attn_mode=image_attn_mode,
+                proj_in_channels=proj_in_channels,
             )
             for _ in range(num_blocks)
         ]
@@ -137,7 +157,8 @@ class MlxSparseStructureFlowModel(nn.Module):
             h = block(h, t_emb, cond, rope_cache=None)
         return h
 
-    def __call__(self, x: mx.array, t: mx.array, cond: mx.array) -> mx.array:
+    def __call__(self, x: mx.array, t: mx.array, cond) -> mx.array:
+        """cond is either an mx.array (cross mode) or a dict {global, proj} (proj mode)."""
         B = x.shape[0]
         R = self.resolution
 
@@ -156,32 +177,44 @@ class MlxSparseStructureFlowModel(nn.Module):
         if self.share_mod:
             t_emb = self.adaLN_modulation(t_emb)
         t_emb = t_emb.astype(compute_dtype)
-        cond = cond.astype(compute_dtype)
+        cond = _cast_cond(cond, compute_dtype)
 
+        # mx.compile can't trace dict args, so skip compile in proj mode and
+        # iterate blocks directly. Cross mode keeps the original compiled path.
+        use_compile = not isinstance(cond, dict)
         if self.pe_mode == "rope":
-            if self._compiled_blocks is None:
-                try:
-                    self._compiled_blocks = mx.compile(self._run_blocks)
-                    logger.info("[MLX] StructureFlow: using mx.compile for block loop")
-                except Exception as e:
-                    logger.warning("[MLX] StructureFlow: mx.compile failed (%s), falling back to per-block eval", e)
-                    self._compiled_blocks = False
-            if self._compiled_blocks:
-                h = self._compiled_blocks(h, t_emb, cond, self._rope_cos, self._rope_sin)
+            if use_compile:
+                if self._compiled_blocks is None:
+                    try:
+                        self._compiled_blocks = mx.compile(self._run_blocks)
+                        logger.info("[MLX] StructureFlow: using mx.compile for block loop")
+                    except Exception as e:
+                        logger.warning("[MLX] StructureFlow: mx.compile failed (%s), falling back to per-block eval", e)
+                        self._compiled_blocks = False
+                if self._compiled_blocks:
+                    h = self._compiled_blocks(h, t_emb, cond, self._rope_cos, self._rope_sin)
+                else:
+                    rope_cache = (self._rope_cos, self._rope_sin)
+                    for i, block in enumerate(self.blocks):
+                        h = block(h, t_emb, cond, rope_cache=rope_cache)
             else:
                 rope_cache = (self._rope_cos, self._rope_sin)
                 for i, block in enumerate(self.blocks):
                     h = block(h, t_emb, cond, rope_cache=rope_cache)
         else:
-            if self._compiled_blocks is None:
-                try:
-                    self._compiled_blocks = mx.compile(self._run_blocks_no_rope)
-                    logger.info("[MLX] StructureFlow: using mx.compile for block loop (no rope)")
-                except Exception as e:
-                    logger.warning("[MLX] StructureFlow: mx.compile failed (%s), falling back to per-block eval", e)
-                    self._compiled_blocks = False
-            if self._compiled_blocks:
-                h = self._compiled_blocks(h, t_emb, cond)
+            if use_compile:
+                if self._compiled_blocks is None:
+                    try:
+                        self._compiled_blocks = mx.compile(self._run_blocks_no_rope)
+                        logger.info("[MLX] StructureFlow: using mx.compile for block loop (no rope)")
+                    except Exception as e:
+                        logger.warning("[MLX] StructureFlow: mx.compile failed (%s), falling back to per-block eval", e)
+                        self._compiled_blocks = False
+                if self._compiled_blocks:
+                    h = self._compiled_blocks(h, t_emb, cond)
+                else:
+                    for block in self.blocks:
+                        h = block(h, t_emb, cond, rope_cache=None)
             else:
                 for block in self.blocks:
                     h = block(h, t_emb, cond, rope_cache=None)
@@ -221,6 +254,8 @@ class MlxSLatFlowModel(nn.Module):
         share_mod: bool = True,
         qk_rms_norm: bool = True,
         qk_rms_norm_cross: bool = True,
+        image_attn_mode: str = "cross",
+        proj_in_channels: int = None,
     ):
         super().__init__()
         self.resolution = resolution
@@ -230,6 +265,7 @@ class MlxSLatFlowModel(nn.Module):
         self.num_heads = num_heads
         self.pe_mode = pe_mode
         self.share_mod = share_mod
+        self.image_attn_mode = image_attn_mode
 
         self.t_embedder = MlxTimestepEmbedder(model_channels)
         if share_mod:
@@ -248,6 +284,8 @@ class MlxSLatFlowModel(nn.Module):
                 share_mod=share_mod,
                 qk_rms_norm=qk_rms_norm,
                 qk_rms_norm_cross=qk_rms_norm_cross,
+                image_attn_mode=image_attn_mode,
+                proj_in_channels=proj_in_channels,
             )
             for _ in range(num_blocks)
         ]
@@ -275,9 +313,10 @@ class MlxSLatFlowModel(nn.Module):
         self,
         x: MlxSparseTensor,
         t: mx.array,
-        cond: mx.array,
+        cond,
         concat_cond: MlxSparseTensor = None,
     ) -> MlxSparseTensor:
+        """cond is mx.array (cross mode) or dict {global, proj} (proj mode)."""
         if concat_cond is not None:
             x = mlx_sparse_cat([x, concat_cond], dim=-1)
 
@@ -295,9 +334,10 @@ class MlxSLatFlowModel(nn.Module):
         if self.share_mod:
             t_emb = self.adaLN_modulation(t_emb)
         t_emb = t_emb.astype(compute_dtype)
-        cond = cond.astype(compute_dtype)
+        cond = _cast_cond(cond, compute_dtype)
 
         # Compute RoPE from sparse coords
+        use_compile = not isinstance(cond, dict)
         if self.pe_mode == "rope":
             coords_3d = x.coords[:, 1:]
             rope_cos, rope_sin = compute_rope_phases(
@@ -305,29 +345,38 @@ class MlxSLatFlowModel(nn.Module):
                 self.model_channels // self.num_heads,
             )
 
-            if self._compiled_blocks is None:
-                try:
-                    self._compiled_blocks = mx.compile(self._run_blocks)
-                    logger.info("[MLX] SLatFlow: using mx.compile for block loop")
-                except Exception as e:
-                    logger.warning("[MLX] SLatFlow: mx.compile failed (%s), falling back to per-block eval", e)
-                    self._compiled_blocks = False
-            if self._compiled_blocks:
-                h = self._compiled_blocks(h, t_emb, cond, rope_cos, rope_sin)
+            if use_compile:
+                if self._compiled_blocks is None:
+                    try:
+                        self._compiled_blocks = mx.compile(self._run_blocks)
+                        logger.info("[MLX] SLatFlow: using mx.compile for block loop")
+                    except Exception as e:
+                        logger.warning("[MLX] SLatFlow: mx.compile failed (%s), falling back to per-block eval", e)
+                        self._compiled_blocks = False
+                if self._compiled_blocks:
+                    h = self._compiled_blocks(h, t_emb, cond, rope_cos, rope_sin)
+                else:
+                    rope_cache = (rope_cos, rope_sin)
+                    for block in self.blocks:
+                        h = block(h, t_emb, cond, rope_cache=rope_cache)
             else:
                 rope_cache = (rope_cos, rope_sin)
                 for block in self.blocks:
                     h = block(h, t_emb, cond, rope_cache=rope_cache)
         else:
-            if self._compiled_blocks is None:
-                try:
-                    self._compiled_blocks = mx.compile(self._run_blocks_no_rope)
-                    logger.info("[MLX] SLatFlow: using mx.compile for block loop (no rope)")
-                except Exception as e:
-                    logger.warning("[MLX] SLatFlow: mx.compile failed (%s), falling back to per-block eval", e)
-                    self._compiled_blocks = False
-            if self._compiled_blocks:
-                h = self._compiled_blocks(h, t_emb, cond)
+            if use_compile:
+                if self._compiled_blocks is None:
+                    try:
+                        self._compiled_blocks = mx.compile(self._run_blocks_no_rope)
+                        logger.info("[MLX] SLatFlow: using mx.compile for block loop (no rope)")
+                    except Exception as e:
+                        logger.warning("[MLX] SLatFlow: mx.compile failed (%s), falling back to per-block eval", e)
+                        self._compiled_blocks = False
+                if self._compiled_blocks:
+                    h = self._compiled_blocks(h, t_emb, cond)
+                else:
+                    for block in self.blocks:
+                        h = block(h, t_emb, cond, rope_cache=None)
             else:
                 for block in self.blocks:
                     h = block(h, t_emb, cond, rope_cache=None)

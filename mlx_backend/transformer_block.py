@@ -5,7 +5,7 @@ Implements AdaLN modulation → self-attn → cross-attn → FFN.
 import mlx.core as mx
 import mlx.nn as nn
 from .norm import LayerNorm32
-from .attention import MlxMultiHeadAttention
+from .attention import MlxMultiHeadAttention, MlxProjectAttention
 
 
 class MlxSparseFeedForwardNet(nn.Module):
@@ -57,10 +57,13 @@ class MlxModulatedSparseTransformerCrossBlock(nn.Module):
         qk_rms_norm: bool = False,
         qk_rms_norm_cross: bool = False,
         qkv_bias: bool = True,
+        image_attn_mode: str = "cross",
+        proj_in_channels: int = None,
     ):
         super().__init__()
         self.channels = channels
         self.share_mod = share_mod
+        self.image_attn_mode = image_attn_mode
 
         self.norm1 = LayerNorm32(channels, elementwise_affine=False, eps=1e-6)
         self.norm2 = LayerNorm32(channels, elementwise_affine=True, eps=1e-6)
@@ -72,12 +75,21 @@ class MlxModulatedSparseTransformerCrossBlock(nn.Module):
             use_rope=use_rope, rope_freq=rope_freq,
             qk_rms_norm=qk_rms_norm,
         )
-        self.cross_attn = MlxMultiHeadAttention(
+
+        cross_attn = MlxMultiHeadAttention(
             channels, num_heads,
             ctx_channels=ctx_channels,
             type="cross", qkv_bias=qkv_bias,
             qk_rms_norm=qk_rms_norm_cross,
         )
+        if image_attn_mode == "proj":
+            _proj_in = proj_in_channels if proj_in_channels is not None else ctx_channels
+            self.cross_attn = MlxProjectAttention(cross_attn, channels, _proj_in)
+        elif image_attn_mode == "cross":
+            self.cross_attn = cross_attn
+        else:
+            raise ValueError(f"Unknown image_attn_mode: {image_attn_mode}")
+
         self.mlp = MlxSparseFeedForwardNet(channels, mlp_ratio=mlp_ratio)
 
         if not share_mod:
@@ -92,14 +104,14 @@ class MlxModulatedSparseTransformerCrossBlock(nn.Module):
         self,
         x: mx.array,
         mod: mx.array,
-        context: mx.array,
+        context,
         rope_cache: tuple = None,
     ) -> mx.array:
         """
         Args:
             x: (N, C) sparse features
             mod: (1, 6*C) or (1, C) modulation signal from timestep
-            context: (M, ctx_C) conditioning features
+            context: (M, ctx_C) cross-attn context, OR dict {'global', 'proj'} in proj mode
             rope_cache: (cos, sin) precomputed RoPE
         """
         if self.share_mod:
@@ -118,9 +130,14 @@ class MlxModulatedSparseTransformerCrossBlock(nn.Module):
         h = h * gate_msa
         x = x + h
 
-        # Cross-attention (no AdaLN, just norm2 with affine)
+        # Cross-attention (no AdaLN, just norm2 with affine).
+        # In proj mode self.cross_attn is MlxProjectAttention; it accepts the
+        # full dict context. In cross mode it's MlxMultiHeadAttention.
         h = self.norm2(x)
-        h = self.cross_attn(h, context=context)
+        if self.image_attn_mode == "proj":
+            h = self.cross_attn(h, context)
+        else:
+            h = self.cross_attn(h, context=context)
         x = x + h
 
         # FFN with AdaLN
@@ -152,10 +169,13 @@ class MlxModulatedTransformerCrossBlock(nn.Module):
         qk_rms_norm: bool = False,
         qk_rms_norm_cross: bool = False,
         qkv_bias: bool = True,
+        image_attn_mode: str = "cross",
+        proj_in_channels: int = None,
     ):
         super().__init__()
         self.channels = channels
         self.share_mod = share_mod
+        self.image_attn_mode = image_attn_mode
 
         self.norm1 = LayerNorm32(channels, elementwise_affine=False, eps=1e-6)
         self.norm2 = LayerNorm32(channels, elementwise_affine=True, eps=1e-6)
@@ -167,12 +187,21 @@ class MlxModulatedTransformerCrossBlock(nn.Module):
             use_rope=use_rope, rope_freq=rope_freq,
             qk_rms_norm=qk_rms_norm,
         )
-        self.cross_attn = MlxMultiHeadAttention(
+
+        cross_attn = MlxMultiHeadAttention(
             channels, num_heads,
             ctx_channels=ctx_channels,
             type="cross", qkv_bias=qkv_bias,
             qk_rms_norm=qk_rms_norm_cross,
         )
+        if image_attn_mode == "proj":
+            _proj_in = proj_in_channels if proj_in_channels is not None else ctx_channels
+            self.cross_attn = MlxProjectAttention(cross_attn, channels, _proj_in)
+        elif image_attn_mode == "cross":
+            self.cross_attn = cross_attn
+        else:
+            raise ValueError(f"Unknown image_attn_mode: {image_attn_mode}")
+
         self.mlp = MlxSparseFeedForwardNet(channels, mlp_ratio=mlp_ratio)
 
         if not share_mod:
@@ -187,14 +216,14 @@ class MlxModulatedTransformerCrossBlock(nn.Module):
         self,
         x: mx.array,
         mod: mx.array,
-        context: mx.array,
+        context,
         rope_cache: tuple = None,
     ) -> mx.array:
         """
         Args:
             x: (N, C) or (B, N, C) dense features
             mod: (B, 6*C) modulation signal
-            context: (M, ctx_C) or (B, M, ctx_C) conditioning features
+            context: (M, ctx_C) cross-attn context, OR dict {'global', 'proj'} in proj mode
             rope_cache: (cos, sin) precomputed RoPE
         """
         if self.share_mod:
@@ -223,7 +252,10 @@ class MlxModulatedTransformerCrossBlock(nn.Module):
         x = x + h
 
         h = self.norm2(x)
-        h = self.cross_attn(h, context=context)
+        if self.image_attn_mode == "proj":
+            h = self.cross_attn(h, context)
+        else:
+            h = self.cross_attn(h, context=context)
         x = x + h
 
         h = self.norm3(x)

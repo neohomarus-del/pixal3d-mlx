@@ -52,6 +52,11 @@ def _resolve_model_path(weights_path: str, rel_path: str) -> str:
 def _load_mlx_flow_model(path: str, config: dict):
     """Load an MLX flow model from config + safetensors."""
     args = config['args']
+    # Pixal3D-Proj args (default to upstream Trellis2 'cross' so trellis2-only
+    # checkpoints keep working).
+    image_attn_mode = args.get('image_attn_mode', 'cross')
+    proj_in_channels = args.get('proj_in_channels')
+
     if config['name'] == 'SparseStructureFlowModel':
         model = MlxSparseStructureFlowModel(
             resolution=args['resolution'],
@@ -66,6 +71,8 @@ def _load_mlx_flow_model(path: str, config: dict):
             share_mod=args.get('share_mod', True),
             qk_rms_norm=args.get('qk_rms_norm', True),
             qk_rms_norm_cross=args.get('qk_rms_norm_cross', True),
+            image_attn_mode=image_attn_mode,
+            proj_in_channels=proj_in_channels,
         )
         is_sparse = False
     elif config['name'] in ('SLatFlowModel', 'ElasticSLatFlowModel'):
@@ -82,6 +89,8 @@ def _load_mlx_flow_model(path: str, config: dict):
             share_mod=args.get('share_mod', True),
             qk_rms_norm=args.get('qk_rms_norm', True),
             qk_rms_norm_cross=args.get('qk_rms_norm_cross', True),
+            image_attn_mode=image_attn_mode,
+            proj_in_channels=proj_in_channels,
         )
         is_sparse = True
     else:

@@ -143,3 +143,51 @@ class MlxMultiHeadAttention(nn.Module):
             v = v.transpose(1, 0, 2)[None]
             out = mx.fast.scaled_dot_product_attention(q, k, v, scale=scale)
             return out[0].transpose(1, 0, 2)  # (N, H, D)
+
+
+# =============================================================================
+# Projection-based attention (Pixal3D image_attn_mode='proj')
+# =============================================================================
+class MlxProjectAttention(nn.Module):
+    """
+    Pixal3D projection-based attention: per-block fusion of global cross-attn
+    output with a view-aligned projected feature.
+
+    Mirrors `pixal3d.modules.attention.proj_attention.ProjectAttention` (and the
+    sparse twin in `pixal3d.modules.sparse.attention.proj_attention`). Since the
+    MLX block treats sparse `feats` as a plain (N, C) tensor, a single class
+    serves both the dense (B, N, C) and sparse (N, C) cases — the per-token
+    add is shape-agnostic.
+
+    forward(x, context):
+        if isinstance(context, dict): unpack to (global, proj)
+        global_out = self.cross_attn_block(x, context=global)
+        proj_out   = self.proj_linear(proj)    # extracts .feats if it's a sparse wrapper
+        return global_out + proj_out
+    """
+
+    def __init__(self, cross_attn_block: "MlxMultiHeadAttention", channels: int, proj_in_channels: int):
+        super().__init__()
+        self.cross_attn_block = cross_attn_block
+        self.proj_linear = nn.Linear(proj_in_channels, channels, bias=True)
+
+    def __call__(self, x: mx.array, context) -> mx.array:
+        # context can be dict {global, proj}, a 2-tuple, or — for legacy
+        # cross-attn paths — a bare tensor (in which case proj falls back to 0
+        # and the layer degenerates to plain cross-attn).
+        if isinstance(context, dict):
+            global_ctx = context['global']
+            proj_ctx = context['proj']
+        elif isinstance(context, (tuple, list)) and len(context) == 2:
+            global_ctx, proj_ctx = context
+        else:
+            return self.cross_attn_block(x, context=context)
+
+        # The sparse wrapper passes its underlying feats explicitly. If the
+        # caller forgot, fall back to `.feats` accessor when it exists.
+        if hasattr(proj_ctx, 'feats') and not isinstance(proj_ctx, mx.array):
+            proj_ctx = proj_ctx.feats
+
+        global_out = self.cross_attn_block(x, context=global_ctx)
+        proj_out = self.proj_linear(proj_ctx)
+        return global_out + proj_out
