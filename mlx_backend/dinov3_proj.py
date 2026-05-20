@@ -26,6 +26,7 @@ from typing import List, Optional, Tuple, Union
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
+import torch
 from PIL import Image
 
 from .dinov3 import MlxDINOv3FeatureExtractor, load_dinov3_from_hf
@@ -263,13 +264,10 @@ class MlxDinoV3ProjFeatureExtractor(nn.Module):
         image_size: int = 512,
         grid_resolution: int = 16,
         use_naf_upsample: bool = False,
+        naf_target_size: Optional[int] = None,
+        naf_device: str = "mps",
     ):
         super().__init__()
-        if use_naf_upsample:
-            raise NotImplementedError(
-                "NAF upsampling not yet ported to MLX. Use PT-MPS fallback or pass "
-                "use_naf_upsample=False for ss stage."
-            )
         self.trunk = trunk
         self.image_size = image_size
         self.grid_resolution = grid_resolution
@@ -278,9 +276,26 @@ class MlxDinoV3ProjFeatureExtractor(nn.Module):
         self.num_register_tokens = trunk.num_register_tokens
         self.patch_size = trunk.patch_size
         self.patch_number = image_size // trunk.patch_size
-        self.proj_channels = self.embed_dim  # no NAF for now
+        self.proj_channels = self.embed_dim * 2 if use_naf_upsample else self.embed_dim
 
         self.proj_grid = MlxProjGrid(grid_resolution, image_size)
+
+        # NAF (PT on MPS) — lazy-loaded.
+        self.naf_target_size = None
+        self.naf_device = naf_device
+        self._naf_model = None  # set on first call
+        if use_naf_upsample:
+            if naf_target_size is None:
+                self.naf_target_size = (128, 128)
+            elif isinstance(naf_target_size, int):
+                self.naf_target_size = (naf_target_size, naf_target_size)
+            else:
+                self.naf_target_size = tuple(naf_target_size)
+
+    def _load_naf(self):
+        if self._naf_model is None:
+            from .naf_torch import load_naf
+            self._naf_model = load_naf(device=self.naf_device)
 
     def __call__(
         self,
@@ -298,17 +313,16 @@ class MlxDinoV3ProjFeatureExtractor(nn.Module):
 
         Returns:
             z_global: [B, 1 + num_register, D]
-            z_proj:   [B, grid_resolution^3, D]
+            z_proj:   [B, grid_resolution^3, D] (or 2D if use_naf_upsample)
         """
         if isinstance(images, list):
             # Resize PIL to exactly image_size x image_size with LANCZOS (matches PT)
-            resized = [img.resize((self.image_size, self.image_size), Image.LANCZOS) for img in images]
+            resized_pil = [img.resize((self.image_size, self.image_size), Image.LANCZOS) for img in images]
         else:
-            # Caller passed a pre-prepared tensor in [0, 1] NHWC at the right size
-            resized = images
+            resized_pil = images  # already prepared; NAF will need this in tensor form
 
         # Trunk handles normalization + ViT forward.
-        z = self.trunk(resized)  # [B, 1 + num_reg + N, D]
+        z = self.trunk(resized_pil)  # [B, 1 + num_reg + N, D]
 
         num_reg = self.num_register_tokens
         z_cls = z[:, 0:1, :]
@@ -317,13 +331,37 @@ class MlxDinoV3ProjFeatureExtractor(nn.Module):
 
         B = z.shape[0]
         h = w = self.patch_number
-        z_patch_spatial = z_patches.reshape(B, h, w, -1)
+        z_patch_spatial = z_patches.reshape(B, h, w, -1)  # NHWC
 
-        z_proj = self.proj_grid(
-            z_patch_spatial, camera_angle_x, distance, mesh_scale,
-        )
+        # LR projection: bilinear-sample the DINOv3 patch feature map.
+        z_proj_lr = self.proj_grid(z_patch_spatial, camera_angle_x, distance, mesh_scale)
 
         z_global = mx.concatenate([z_cls, z_reg], axis=1)
+
+        if not self.use_naf_upsample:
+            return z_global, z_proj_lr
+
+        # ----- NAF path (PT on MPS) -----
+        self._load_naf()
+        # Build the unnormalized image tensor that NAF expects: [B, 3, H, W] in [0,1].
+        image_for_naf_np = np.stack([
+            np.array(img.convert("RGB"), dtype=np.float32) / 255.0
+            for img in resized_pil
+        ])  # [B, H, W, 3]
+        image_for_naf = torch.from_numpy(image_for_naf_np).permute(0, 3, 1, 2).to(self.naf_device)
+
+        # LR features for NAF: [B, D, h, w] in PT (channels-first).
+        lr_np = np.asarray(z_patch_spatial.astype(mx.float32))  # [B, h, w, D]
+        lr_features = torch.from_numpy(lr_np).permute(0, 3, 1, 2).to(self.naf_device)
+
+        with torch.no_grad():
+            hr_features = self._naf_model(image_for_naf, lr_features, self.naf_target_size)
+        # Back to MLX as NHWC.
+        hr_np = hr_features.permute(0, 2, 3, 1).contiguous().cpu().numpy()
+        hr_features_mx = mx.array(hr_np)  # [B, H', W', D]
+
+        z_proj_hr = self.proj_grid(hr_features_mx, camera_angle_x, distance, mesh_scale)
+        z_proj = mx.concatenate([z_proj_lr, z_proj_hr], axis=-1)  # [B, R^3, 2D]
         return z_global, z_proj
 
 
@@ -335,6 +373,8 @@ def load_dinov3_proj_from_hf(
     image_size: int = 512,
     grid_resolution: int = 16,
     use_naf_upsample: bool = False,
+    naf_target_size: Optional[int] = None,
+    naf_device: str = "mps",
 ) -> MlxDinoV3ProjFeatureExtractor:
     """Load a DINOv3 trunk from HF and wrap it in a proj feature extractor."""
     trunk = load_dinov3_from_hf(model_name, image_size=image_size)
@@ -343,4 +383,6 @@ def load_dinov3_proj_from_hf(
         image_size=image_size,
         grid_resolution=grid_resolution,
         use_naf_upsample=use_naf_upsample,
+        naf_target_size=naf_target_size,
+        naf_device=naf_device,
     )
