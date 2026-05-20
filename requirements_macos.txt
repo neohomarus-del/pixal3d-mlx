@@ -1,0 +1,61 @@
+# Pixal3D MLX requirements (Apple Silicon)
+# Forked from pedronaugusto/trellis2-apple/requirements_macos.txt and
+# extended with Pixal3D-specific Python deps.
+#
+# NOT INCLUDED (CUDA-only): flash_attn, spconv, torchsparse, natten,
+# o_voxel CUDA build. Replaced by trellis2-apple's MLX/Metal backends
+# below, plus port-specific work in mlx_backend/.
+
+# --- Core (inherited from trellis2-apple) ---
+# torch >= 2.11.0 is required because mtlgemm's metal_context.mm calls
+# at::mps::dispatch_sync_with_rethrow, promoted from at::native::mps::
+# to at::mps:: in PyTorch 2.11 (PR #167445, merged 2025-11-11).
+torch>=2.11.0
+torchvision>=0.26.0
+transformers>=4.40.0,<5
+safetensors
+huggingface_hub
+pillow
+numpy
+
+# --- Mesh processing ---
+trimesh
+xatlas
+fast-simplification
+pygltflib
+
+# --- Image processing ---
+opencv-python-headless
+
+# --- Server / UI ---
+fastapi
+uvicorn[standard]
+pydantic>=2.0
+gradio
+
+# --- MLX (Apple Silicon native) ---
+mlx>=0.31.0
+
+# --- Metal GPU packages (build with: pip install --no-build-isolation <url>) ---
+mtldiffrast @ https://github.com/pedronaugusto/mtldiffrast/archive/main.tar.gz
+cumesh @ https://github.com/pedronaugusto/mtlmesh/archive/main.tar.gz
+flex_gemm @ https://github.com/pedronaugusto/mtlgemm/archive/main.tar.gz
+
+# --- Pixal3D-specific ---
+# Imports surveyed in pixal3d/: easydict (9 files), plyfile (utils),
+# utils3d (10 files), moge (camera estimation in inference.py).
+easydict
+plyfile
+git+https://github.com/microsoft/MoGe.git
+# utils3d: upstream requirements-hfdemo.txt uses a Linux-only LDYang694
+# wheel. Install the pure-Python upstream and verify on first run; if a
+# missing `pt` alias / `depth_map_to_point_map` helper bites, switch to
+# building from source. See fblissjr/Pixal3D CLAUDE.md for context.
+utils3d
+
+# --- Misc ---
+tqdm
+imageio
+imageio-ffmpeg
+scipy
+einops
