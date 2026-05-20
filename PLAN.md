@@ -322,14 +322,45 @@ File: `mlx_backend/dinov3_proj.py`
   - Don't reorder by layer name; just transpose 4D conv weights.
 - Validate by loading + forward pass with random input
 
-### Phase 6 — End-to-end (1–2 days)
+### Phase 6 — End-to-end (1–2 days) — DONE 2026-05-19
 - Wire `inference.py` MLX path (mirror upstream's `inference.py` but route
-  through MLX pipeline)
+  through MLX pipeline) — `run_pixal3d_mlx.py`
 - Use `mtlmesh` (cumesh-Metal from trellis2-apple) for all mesh post-proc
-- First successful GLB generation
-- If `o_voxel.postprocess.to_glb` needs CUDA paths Pixal3D doesn't have an MLX
-  equivalent for, fall back to `pixal3d-mac/pixal3d/utils/o_voxel_native_export.py`
-  (706-line Python implementation).
+- First successful GLB generation — `phase4_turtle.glb`, 191s inference +
+  55s post on M3 Ultra
+- `o_voxel.postprocess.to_glb` worked through trellis2-apple's existing
+  Metal mtlmesh path — no need for the 706-line CPU fallback.
+
+#### Phase 6 perf experiments (no-op results, recorded for posterity)
+
+Tried two speed levers that PLAN.md and trellis2-apple advertised; neither
+moved the needle on our MLX hot path. Both code changes left in tree
+(faithful ports) but documented as no-ops.
+
+1. **`flex_gemm_sparse_attn`** (env `ATTN_BACKEND=flex_gemm_sparse_attn`).
+   trellis2-apple claims 5-15× over SDPA-padded-CPU-bounce. Ported the
+   matching codepath into `pixal3d/modules/sparse/attention/full_attn.py`.
+   Result: 191s sdpa → 217s flex_gemm (+14%). Why: the patched function is
+   PT-side `sparse_scaled_dot_product_attention`, but our MLX adapters
+   intercept flow models and decoders before PT attention is ever called.
+   The env var only matters for pure-PT inference. Real lever for MLX would
+   be a bridge from MLX-side attention to PT+flex_gemm per call — likely
+   bridge-cost-dominated, not attempted.
+
+2. **`mx.compile` in proj mode**. The original code gated compile out when
+   cond is a dict (mx.compile can't trace dicts as inputs). Refactored to
+   add `_run_blocks_proj{,_no_rope}` that take cond as separate positional
+   `(global, proj)` args and rebuild the dict inside. Result: 191s sdpa →
+   198s compile (+4%). Steady-state per-step matches sdpa, but the one-time
+   trace cost (5-9s per flow-model first-step) eats into the 12-step
+   sampler budget. Would amortize better at higher step counts. Reverted to
+   keep the code simple; conclusion is MLX dynamic execution is already at
+   the kernel-fusion ceiling for our block shape.
+
+Net: 4 min wall-clock is close to optimal for this stack on M3 Ultra.
+Open speed paths that haven't been explored: reducing `max_num_tokens` for
+1536_cascade, dropping sampling steps, and (speculatively) a direct
+MLX-side flex_gemm bridge for sparse attention.
 
 ### Phase 7 — Parity / quality (2–3 days)
 - Generate same image through HF Spaces (CUDA reference) and local MLX port.

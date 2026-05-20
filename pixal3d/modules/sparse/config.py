@@ -5,7 +5,7 @@ DEBUG = False
 ATTN = 'flash_attn'
 
 VALID_CONV_BACKENDS = ['none', 'spconv', 'torchsparse', 'flex_gemm']
-VALID_ATTN_BACKENDS = ['xformers', 'flash_attn', 'flash_attn_3', 'flash_attn_4', 'sdpa', 'naive']
+VALID_ATTN_BACKENDS = ['xformers', 'flash_attn', 'flash_attn_3', 'flash_attn_4', 'sdpa', 'naive', 'flex_gemm_sparse_attn']
 
 def __from_env():
     import os
@@ -41,6 +41,6 @@ def set_debug(debug: bool):
     global DEBUG
     DEBUG = debug
 
-def set_attn_backend(backend: Literal['xformers', 'flash_attn', 'flash_attn_3', 'flash_attn_4', 'sdpa', 'naive']):
+def set_attn_backend(backend: Literal['xformers', 'flash_attn', 'flash_attn_3', 'flash_attn_4', 'sdpa', 'naive', 'flex_gemm_sparse_attn']):
     global ATTN
     ATTN = backend
