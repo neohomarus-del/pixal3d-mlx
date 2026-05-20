@@ -203,16 +203,91 @@ This is the clean path.
 - Verify import + smoke test: load TRELLIS-2's MLX modules, ensure they all
   import under Python 3.11 and the Metal extensions resolve.
 
-### Phase 2 — Recon (½ day)
-- Diff `pipelines/pixal3d_image_to_3d.py` vs `pipelines/trellis2_image_to_3d.py`
-  side-by-side. Catalog every signature change.
-- Read `pixal3d/modules/image_feature_extractor.py` (the novel piece) end-to-end.
-  Sketch the back-projection math on paper.
-- Open the 4 cond-model checkpoints on Hugging Face for `TencentARC/Pixal3D` —
-  record file names, sizes, layer-name conventions.
-- Check MLX API for grid_sample — `mx.grid_sample` exists since MLX 0.21,
-  confirm it handles trilinear sampling and matches PyTorch's behavior at
-  boundaries.
+### Phase 2 — Recon (½ day) — DONE 2026-05-19
+
+**Key findings (some override earlier assumptions in this doc):**
+
+1. **The 4 "cond models" share ONE set of DINOv3 weights.** They are 4 module
+   instances of `DinoV3ProjFeatureExtractor` with different `image_size` /
+   `grid_resolution` / `use_naf_upsample` settings — not 4 separately-trained
+   checkpoints. inference.py rebuilds them externally after `from_pretrained`.
+   No new image-cond weights to convert.
+
+   | Stage | image_size | grid_res | NAF | NAF target |
+   |---|---|---|---|---|
+   | ss | 512 | 16 | no | — |
+   | shape_512 | 512 | 32 | yes | 512 |
+   | shape_1024 | 1024 | 64 | yes | 512 |
+   | tex_1024 | 1024 | 64 | yes | 1024 |
+
+2. **HF pipeline.json publishes the TRELLIS-2 path**, not the proj path.
+   `name: Trellis2ImageTo3DPipeline`, `image_cond_model: DinoV3FeatureExtractor`
+   (single). The 7 safetensors total 24 GB:
+   - `ss_flow_img_dit_1_3B_64_bf16` (5.4 GB) + `ss_dec_conv3d_16l8_fp16` (148 MB)
+   - `slat_flow_img2shape_dit_1_3B_512_bf16` (5.5 GB)
+   - `slat_flow_img2shape_dit_1_3B_1024_bf16` (5.5 GB)
+   - `slat_flow_imgshape2tex_dit_1_3B_1024_bf16` (5.5 GB)
+   - `shape_dec_next_dc_f16c32_fp16` (949 MB) + `tex_dec_next_dc_f16c32_fp16` (949 MB)
+
+3. **`DinoV3ProjFeatureExtractor` returns 2 outputs**: `z_global` ([B, 1+num_reg, D])
+   and `z_proj` ([B, R³, D] or [B, R³, 2D] with NAF concat). The pipeline routes
+   z_proj differently per stage — for shape/tex stages, it's reshaped to
+   [B, R, R, R, D] and indexed by `coords[:, 1:4]` (integer voxel indices), then
+   wrapped in a SparseTensor. Not a grid_sample — pure indexing.
+
+4. **NAF upsampler is loaded from `torch.hub('valeoai/NAF', 'naf')`.** Frozen,
+   only ~25M params. 3 of 4 stages use it (all except `ss`). MLX port deferred —
+   PT-MPS fallback acceptable for Phase 6 testing.
+
+5. **Pipeline-level differences vs Trellis2:**
+   - 4 `image_cond_model_*` slots (set to None in from_pretrained; populated by
+     `inference.py:init_pipeline`)
+   - `run()` accepts `camera_params={camera_angle_x, distance, mesh_scale}`
+   - Only `1024_cascade` and `1536_cascade` pipeline types supported (no `512`/`1024`)
+   - cond dict is `{'global': ..., 'proj': ...}`, not a single tensor
+   - HR resolution auto-clamps down by `max_num_tokens` budget
+   - Cascade: LR(512) → upsample 4× → HR(1024 or 1536), with HR cond fetched at HR coords
+
+6. **`mx.grid_sample` does NOT exist** in MLX 0.31.2 (earlier note in this doc
+   was wrong). Hand-rolled 2D bilinear sampler matches `F.grid_sample(align_corners=False,
+   padding_mode='border')` to fp32 precision (max diff 2.4e-7). ~30 lines. See
+   Phase 3.
+
+7. **Sparse attention backend on Apple**: pamo's minimal patch (allow `'naive'`)
+   applied. With `ATTN_BACKEND=sdpa` env var, the patched fallback codepath runs.
+   trellis2-apple has a faster `flex_gemm_sparse_attn` (Metal flash-attn-v2, 5–15×
+   over SDPA-CPU-bounce) but porting requires changes in `full_attn.py` — Phase 6
+   perf work.
+
+**Math sketch for back-projection** (in `pixal3d/trainers/.../image_conditioned_proj.py`,
+extracted in this session — to be re-implemented in MLX during Phase 3):
+
+```
+ProjGrid:
+  grid = meshgrid(linspace(-1,1,R)³)                  # [R³, 3]
+  rotation = [[1,0,0],[0,0,-1],[0,1,0]]               # to Blender axes
+  grid_blender = grid @ rotation.T / (2 * mesh_scale)
+
+  M = front_view_transform_matrix.clone()             # [B, 4, 4]
+  M[:, 1, 3] = -distance                              # set camera translation
+
+  world_to_camera = inv(M)                            # fp32
+  cam = homog(grid_blender) @ world_to_camera.T       # [B, N, 4]→[B, N, 3]
+  depth = -cam[..., 2]                                # Blender convention
+
+  f = 16 / tan(camera_angle_x / 2)                    # mm
+  f_px = f * resolution / 32.0                        # pixels
+  x_ndc = f_px * cam[..., 0] / -cam[..., 2]
+  y_ndc = f_px * cam[..., 1] / -cam[..., 2]
+  x_px = x_ndc + resolution/2
+  y_px = -y_ndc + resolution/2                        # flip Y
+
+  uv_norm = ((x_px, y_px) + 0.5) / resolution * 2 - 1 # NDC for grid_sample
+  z_proj = bilinear_sample(features_map_bhwc, uv_norm, padding='border')
+```
+
+(Original Phase 2 todos for historical reference: diff pipelines, read
+image_feature_extractor, catalog HF checkpoints, verify mx.grid_sample.)
 
 ### Phase 3 — Port DinoV3ProjFeatureExtractor (2–3 days)
 File: `mlx_backend/dinov3_proj.py`
